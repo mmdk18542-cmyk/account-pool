@@ -1,0 +1,28 @@
+@import "tailwindcss";
+
+@theme {
+  --color-pool-bg: #0a0f1a;
+  --color-pool-surface: #111827;
+  --color-pool-surface-2: #1a2436;
+  --color-pool-border: #24304a;
+  --color-pool-text: #e5eaf3;
+  --color-pool-muted: #8b98b0;
+  --color-pool-accent: #38bdf8;
+  --font-sans: "Inter", ui-sans-system, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: var(--color-pool-bg);
+  color: var(--color-pool-text);
+  font-family: var(--font-sans);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-pool-border) transparent;
+}

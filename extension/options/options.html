@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Account Pool — Options</title>
+<link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main>
+    <h1><img src="../icons/icon48.png" alt="" width="24" height="24"> Account Pool — Options</h1>
+
+    <section class="card">
+      <h2>Local server</h2>
+      <label>Server URL
+        <input id="apiBase" type="url" placeholder="http://localhost:47831">
+      </label>
+      <label>API token (from your backend — stored only in this browser's extension storage)
+        <input id="apiToken" type="password" autocomplete="off" placeholder="Bearer token">
+      </label>
+      <div class="row">
+        <button id="save">Save</button>
+        <button id="test" class="ghost">Test connection</button>
+        <span id="status"></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Operation recording preferences</h2>
+      <label class="check">
+        <input id="captureValues" type="checkbox">
+        Capture input <em>contents</em> while recording (off by default — only field names and lengths are recorded). Password fields are <strong>never</strong> captured, even with this on.
+      </label>
+      <label>Screen chunk length (seconds)
+        <input id="chunkSeconds" type="number" min="3" max="60" step="1" value="10">
+      </label>
+    </section>
+
+    <section class="card">
+      <h2>Macro driver (replay)</h2>
+      <label class="check">
+        <input id="driverEnabled" type="checkbox">
+        Enable the macro driver (on by default — it only becomes usable once an API token is saved above).
+      </label>
+      <p>The driver replays macros <strong>you approved</strong> in the brain's proposal list, in a tab you choose, and <strong>only when you press Run</strong> in the popup — there is no autostart and no scheduled replay. Elevated-risk macros additionally need an explicit confirm checkbox in the popup for every run. Password fields are <strong>always refused</strong> by the driver. A visible badge with a Stop button sits in the page for the whole run, and every run is journaled on your own server.</p>
+    </section>
+
+    <section class="card privacy">
+      <h2>Privacy — how recording works</h2>
+      <ul>
+        <li><strong>Opt-in, every time.</strong> Recording starts only when you click “Start recording” in the popup. There is no autostart and no background capture.</li>
+        <li><strong>Visible.</strong> While recording, a red indicator is shown in the page corner and the popup shows “ON”.</li>
+        <li><strong>Local only.</strong> Screen chunks and action traces go only to <em>your own</em> backend at the URL above and are stored in <em>your own</em> database. Nothing is sent to any third party, ever.</li>
+        <li><strong>Passwords are never recorded.</strong> Other inputs are metadata-only (field name + length) unless you explicitly enable content capture above.</li>
+        <li><strong>Stop anytime.</strong> Click “Stop recording”, or close the recorded tab — the session ends immediately.</li>
+        <li><strong>Offline safety.</strong> If your server is unreachable, chunks are parked in the extension's local storage on this machine and uploaded later — still only to your server.</li>
+      </ul>
+    </section>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>

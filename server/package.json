@@ -1,0 +1,1 @@
+{"description":"Account Pool — self-hosted backend: own SQLite file, REST + SSE API, zero runtime dependencies (node:http + node:sqlite).","devDependencies":{"@types/node":"^22.10.0","typescript":"^5.7.2"},"name":"account-pool-server","private":true,"scripts":{"build":"tsc -p tsconfig.json","start":"npm run build && node dist/index.js"},"type":"module","version":"0.1.0"}

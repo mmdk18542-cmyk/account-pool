@@ -1,0 +1,32 @@
+{
+  "dependencies": {
+    "dexie": "^4.0.11",
+    "lucide-react": "^0.469.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "description": "Account Pool \u2014 multi-account pool manager: link and manage Google Workspace, Facebook, Instagram, TikTok, X and Telegram accounts from one dashboard.",
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tailwindcss": "^4.0.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vitest": "^2.1.8"
+  },
+  "name": "account-pool",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "dev": "vite",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "server": "npm --prefix server run start"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}

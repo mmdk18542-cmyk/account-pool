@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Account Pool</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="../icons/icon48.png" alt="" width="20" height="20"><strong>Account Pool</strong></div>
+    <span id="conn" class="conn off">● checking…</span>
+  </header>
+
+  <section id="recbar" class="recbar">
+    <span id="recLabel">Operation recording: off</span>
+    <button id="recBtn" class="rec">Start recording</button>
+  </section>
+  <p class="hint">Recording is opt-in and explicit: it captures this tab's screen + your actions and stores them only in your own database.</p>
+
+  <section id="macrobar" class="macrobar">
+    <div class="macro-head">
+      <strong>Approved macros</strong>
+      <span id="macroTab" class="macro-tab">target tab: …</span>
+    </div>
+    <div id="macroRun" class="macro-run" hidden>
+      <span id="macroProgress"></span>
+      <button id="macroStop" class="small stop">Stop</button>
+    </div>
+    <div id="macroList"><p class="empty">Loading macros…</p></div>
+    <p class="hint">A macro replays in the tab shown above, only when you press Run. Elevated-risk macros need the extra confirm ticked first.</p>
+  </section>
+
+  <main id="accounts"><p class="empty">Loading accounts…</p></main>
+
+  <footer>
+    <button id="refresh" class="ghost">Refresh</button>
+    <a href="#" id="openOptions">Options &amp; privacy</a>
+  </footer>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="popup.js"></script>
+</body>
+</html>
