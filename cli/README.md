@@ -34,6 +34,9 @@ configured backend.
 | Command | Backend calls | Purpose |
 | --- | --- | --- |
 | `poolctl status` | `GET /api/health`, `GET /api/accounts` | Server health + account counts (by status / platform). Counts are best-effort: health alone is a valid status. |
+| `poolctl server backup` | `POST /api/admin/backup` | Snapshot the whole server DB into `data/backups/` on the server (SQLite VACUUM INTO); prints the backup name + size. |
+| `poolctl server backups` | `GET /api/admin/backups` | List DB backups stored on the server (name, bytes, created). |
+| `poolctl server restore <name>` | `POST /api/admin/restore` | Restore the server DB from a backup. The server takes a `pre-restore` safety backup first, and refuses (HTTP 409, surfaced as `http_error`) while execution runs or recording sessions are in flight. Restoring also rolls back API tokens/brain config to the backup's state. |
 | `poolctl accounts list [--platform <id>] [--status <s>]` | `GET /api/accounts?platform=&status=` | List pool accounts, optionally filtered. |
 | `poolctl accounts show <id>` | `GET /api/accounts/:id` | Full detail for one account. |
 | `poolctl open <id>` | `POST /api/control/open` `{accountId}` | Ask the backend to open/launch the account session; prints the returned launch URL/info. |
@@ -55,8 +58,19 @@ configured backend.
 | `poolctl brain executions show <id>` | `GET /api/brain/executions/:id` | Show one execution run with its full step journal (read-only). |
 | `poolctl brain workflows list` | `GET /api/brain/workflows` | List the published Brain v5 semantic workflow library: id, name, current version, support, platforms, semantic steps. `library` is `null` until a BrainV5 publishes. |
 | `poolctl brain workflows diff <id> <vA> <vB>` | `GET /api/brain/workflows` | Step-level diff between two versions of one workflow (JS port of `diffWorkflowVersions`): same/added/removed/changed ops, LCS-aligned. Unknown id/version fails with code `not_found`. |
-| `poolctl brain sensitivity [algorithm]` | `GET /api/algorithms/runs` | Tornado sensitivity over stored runs (optionally one algorithm): per-parameter predicted-score swing, most influential first. **Port**: sweeps use a plain IDW surrogate (the brain library's `BrainV5.sensitivity()` uses its local-polynomial surrogate — rankings agree, absolute swings are port approximations; the JSON says so in `implementation`). |
-| `poolctl brain forecast [algorithm] [--horizon 5]` | `GET /api/algorithms/runs` | Score forecast (Theil–Sen trend + MAD 80%/95% prediction intervals + P(beat best)). **Port** of `forecastRuns`, recent window only — no change-point segmentation. |
+| `poolctl brain sensitivity [algorithm]` | `GET /api/algorithms/runs` | Tornado sensitivity over stored runs (optionally one algorithm): per-parameter predicted-score swing, most influential first, plus Morris screening + interaction hints when the brain library answers. **Engine**: the true brain library via `brain/cli-bridge.mjs` (see below) when `brain/dist` is built; otherwise the built-in IDW **port** (rankings agree, absolute swings are approximations). The JSON field `implementation` says which: `"brain-library"` or `"cli-port"`. |
+| `poolctl brain forecast [algorithm] [--horizon 5]` | `GET /api/algorithms/runs` | Score forecast (Theil–Sen trend + MAD 80%/95% prediction intervals + P(beat best)). **Engine**: the true brain library via `brain/cli-bridge.mjs` when `brain/dist` is built (real `forecastRuns`, incl. last-segment-only fitting after a change point); otherwise the built-in **port** (recent window only, no segmentation). `implementation`: `"brain-library"` or `"cli-port"`. |
+
+**The brain bridge (`brain/cli-bridge.mjs`):** poolctl itself stays
+zero-dependency plain JS, so for `sensitivity`/`forecast` it spawns
+`brain/cli-bridge.mjs`, a small Node script that imports the COMPILED
+brain library (`brain/dist/`, built with `npm --prefix brain run
+build`) and delegates to the real `explain.ts` functions — nothing is
+re-implemented. The bridge speaks one JSON object in on stdin, one
+JSON object out on stdout. If `brain/dist` is missing or the bridge
+fails, poolctl silently falls back to its ports and labels the output
+`implementation: "cli-port"`; rebuild the brain
+(`npm --prefix brain run build`) to get `"brain-library"` back.
 
 **Run-score convention for `sensitivity` / `forecast`:** a stored run is
 usable when its `inputs` are non-empty (sensitivity only) and its score —

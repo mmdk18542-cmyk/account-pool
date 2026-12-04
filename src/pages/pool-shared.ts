@@ -528,10 +528,124 @@ export function loadState(): PoolState {
 }
 
 export function saveState(state: PoolState): void {
+  noteDirtyAccounts(stateCache, state);
   stateCache = state;
   stateDirty = true;
   const snapshot = state;
   enqueueWrite(() => persistState(snapshot));
+}
+
+/* ----------------- dirty tracking for backend sync ------------------ */
+/* src/core/sync.ts reconciles Dexie with the self-hosted backend. It   */
+/* needs to know which accounts the user touched locally since the      */
+/* last successful sync. Page edits all flow through saveState(), so    */
+/* the diff between the previous cache and the new state identifies     */
+/* them exactly (the page shape carries no updatedAt of its own, so a   */
+/* serialized comparison is reliable here). The dirty map               */
+/* (accountId -> ISO time of the latest unsynced edit) is persisted     */
+/* in the Dexie appSettings table under `sync:dirty:v1` — it survives   */
+/* reloads, so offline edits are still pushed on the next launch.       */
+
+const DIRTY_KEY = 'sync:dirty:v1';
+let dirtyCache: Record<string, string> | null = null;
+let dirtyHydration: Promise<void> | null = null;
+
+function noteDirtyAccounts(prev: PoolState | null, next: PoolState): void {
+  const prevById = new Map((prev?.accounts ?? []).map((a) => [a.id, JSON.stringify(a)]));
+  const touched: string[] = [];
+  const nextIds = new Set<string>();
+  for (const account of next.accounts) {
+    nextIds.add(account.id);
+    const before = prevById.get(account.id);
+    if (before === undefined || before !== JSON.stringify(account)) touched.push(account.id);
+  }
+  for (const id of prevById.keys()) {
+    if (!nextIds.has(id)) touched.push(id); // removed locally
+  }
+  if (touched.length === 0) return;
+  const now = new Date().toISOString();
+  dirtyCache = { ...(dirtyCache ?? {}) };
+  for (const id of touched) dirtyCache[id] = now;
+  const snapshot = { ...dirtyCache };
+  enqueueWrite(async () => {
+    await db.appSettings.put({ key: DIRTY_KEY, value: snapshot, updatedAt: now });
+  });
+}
+
+async function hydrateDirty(): Promise<void> {
+  if (dirtyCache !== null) return;
+  if (!dirtyHydration) {
+    dirtyHydration = (async () => {
+      try {
+        const row = await db.appSettings.get(DIRTY_KEY);
+        const fromDb =
+          row?.value && typeof row.value === 'object'
+            ? (row.value as Record<string, string>)
+            : {};
+        // Edits recorded in memory while hydration was in flight win.
+        dirtyCache = { ...fromDb, ...(dirtyCache ?? {}) };
+      } catch {
+        dirtyCache = dirtyCache ?? {};
+      }
+    })();
+  }
+  await dirtyHydration;
+}
+
+/** Account ids with local edits not yet pushed to the backend, mapped
+ *  to the ISO time of the latest edit (used for conflict resolution). */
+export async function getDirtyAccountIds(): Promise<Record<string, string>> {
+  await hydrateDirty();
+  return { ...(dirtyCache ?? {}) };
+}
+
+/** Drop ids from the dirty map once the sync engine has pushed them
+ *  (or a conflict resolution discarded the local edit). */
+export async function clearDirtyAccountIds(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  await hydrateDirty();
+  dirtyCache = { ...(dirtyCache ?? {}) };
+  for (const id of ids) delete dirtyCache[id];
+  const snapshot = { ...dirtyCache };
+  enqueueWrite(async () => {
+    await db.appSettings.put({
+      key: DIRTY_KEY,
+      value: snapshot,
+      updatedAt: new Date().toISOString(),
+    });
+  });
+  await flushPoolState();
+}
+
+/**
+ * Adopt a reconciled state produced by the backend sync engine
+ * (src/core/sync.ts). The canonical rows are written to Dexie EXACTLY
+ * as given — crucially without re-stamping updatedAt the way the
+ * page-edit persist path does — and the in-memory page cache is rebuilt
+ * from them, so pages re-render with the server-reconciled data via
+ * the usual `pool:navigate` notification. Non-page audit rows already
+ * in Dexie (vault.* entries) are untouched: bulkPut only upserts the
+ * rows it is given.
+ */
+export async function adoptSyncedState(
+  canonicalAccounts: CanonicalAccount[],
+  canonicalAudit: CanonicalAuditEntry[],
+  removeAccountIds: string[] = [],
+): Promise<void> {
+  enqueueWrite(async () => {
+    if (removeAccountIds.length > 0) await db.accounts.bulkDelete(removeAccountIds);
+    if (canonicalAccounts.length > 0) await db.accounts.bulkPut(canonicalAccounts);
+    if (canonicalAudit.length > 0) await db.auditLog.bulkPut(canonicalAudit);
+    const pageAudit = canonicalAudit
+      .map(auditFromCanonical)
+      .filter((e): e is AuditEntry => e !== null)
+      .sort((a, b) => (a.at < b.at ? 1 : -1));
+    stateCache = { accounts: canonicalAccounts.map(accountFromCanonical), audit: pageAudit };
+    stateDirty = false;
+    hydrationStarted = true;
+    notifyStateChanged();
+  });
+  await flushPoolState();
 }
 
 export function makeAudit(partial: Omit<AuditEntry, 'id' | 'at'> & { at?: string }): AuditEntry {

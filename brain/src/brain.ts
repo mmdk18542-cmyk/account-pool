@@ -1896,6 +1896,17 @@ export interface EnsembleTrainingState {
   trainedAt: number;
 }
 
+/**
+ * Default cap (in sessions) of the v4 model's bounded raw-trace tail.
+ * learnOnline rebuilds the batch layers (suffix tree, platform brains,
+ * session guard) from this tail, so their memory footprint — and their
+ * rebuild cost — stay bounded no matter how long the brain runs: the
+ * batch layers are always a function of at most the most recent
+ * `traceTailCap` sessions. (The v2/v3 core keeps its own full history;
+ * the tail bounds only the v4 batch-layer refresh.)
+ */
+export const DEFAULT_TRACE_TAIL_CAP = 200;
+
 export interface BrainModelV4 {
   version: typeof BRAIN_MODEL_VERSION_V4;
   trainedAt: number;
@@ -1911,6 +1922,18 @@ export interface BrainModelV4 {
   platforms: PlatformBrainsModel | null;
   /** Journal of every macro execution run through this facade. */
   executions: ExecutionResult[];
+  /**
+   * Bounded raw-trace tail: the most recent sessions (oldest first,
+   * deep copies), capped at `traceTailCap`. learnFromTraces seeds it
+   * with the last sessions of the training corpus; learnOnline appends
+   * the new sessions, trims to the cap, and rebuilds the batch layers
+   * (pst / behavior / platforms) from it — so an online update never
+   * needs the caller to resend history, and the layers reflect recent
+   * behavior even between full retrains.
+   */
+  traceTail: Trace[];
+  /** Cap in force for `traceTail` (sessions). */
+  traceTailCap: number;
 }
 
 export type BrainModelAnyV4 = BrainModel | BrainModelV2 | BrainModelV3 | BrainModelV4;
@@ -1925,6 +1948,8 @@ export function emptyBrainModelV4(): BrainModelV4 {
     behavior: null,
     platforms: null,
     executions: [],
+    traceTail: [],
+    traceTailCap: DEFAULT_TRACE_TAIL_CAP,
   };
 }
 
@@ -1932,6 +1957,22 @@ export interface LearnV4Options extends LearnV3Options {
   /** Suffix-tree options (depth cap, min count, smoothing). */
   pst?: PstOptions;
   /** Per-platform brain options (prior strength m, starved threshold). */
+  platforms?: PlatformBrainsOptions;
+  /**
+   * Cap (sessions) for the model's bounded raw-trace tail, the buffer
+   * learnOnline rebuilds the v4 batch layers from. Default: the cap
+   * already in force (DEFAULT_TRACE_TAIL_CAP on a fresh brain).
+   */
+  tailCap?: number;
+}
+
+/** Options for BrainV4/BrainV5 learnOnline. */
+export interface LearnOnlineV4Options {
+  /** Override the trace-tail cap (sessions) for this and later updates. */
+  tailCap?: number;
+  /** Suffix-tree options for the tail rebuild. */
+  pst?: PstOptions;
+  /** Per-platform brain options for the tail rebuild. */
   platforms?: PlatformBrainsOptions;
 }
 
@@ -2002,6 +2043,25 @@ export interface BrainServerClientOptions {
 export const BRAIN_MODEL_KV_KEY = 'brain:model:v4';
 /** The kv key the latest self-eval health is published under (the key the v3 server insights port reads). */
 export const BRAIN_HEALTH_KV_KEY = 'brain:health';
+/**
+ * The kv key the latest drift explanation is published under.
+ * GET /api/brain/insights PREFERS this brain-computed payload
+ * (driftSource: 'brain') over its own mean-shift port
+ * (driftSource: 'server-port') whenever it is present.
+ */
+export const BRAIN_DRIFT_KV_KEY = 'brain:drift';
+
+/** Optional extras for publishToServer (v4 + v5 facades). */
+export interface PublishOptions {
+  /**
+   * Algorithm runs to explain drift for: when provided, the facade
+   * publishes explainDrift(runs) under kv 'brain:drift' so the server
+   * insights endpoint can serve the brain's own drift analysis. When
+   * omitted, no drift key is written and publishing behaves exactly
+   * as before.
+   */
+  runs?: AlgorithmRun[];
+}
 
 /** HTTP BrainServerClient against the Account Pool server's /api/brain/kv/:key endpoints. */
 export function createHttpBrainServerClient(options: BrainServerClientOptions): BrainServerClient {
@@ -2046,6 +2106,10 @@ export interface PublishResult {
   healthKey: typeof BRAIN_HEALTH_KV_KEY;
   /** The health snapshot published (null when no evaluation exists to publish). */
   health: BrainHealthSnapshot | null;
+  /** The kv key drift is published under (written only when runs were provided). */
+  driftKey: typeof BRAIN_DRIFT_KV_KEY;
+  /** The drift explanation published (null when no runs were provided). */
+  drift: DriftExplanation | null;
   publishedAt: number;
 }
 
@@ -2060,12 +2124,35 @@ export interface DigestOptions {
   now?: number;
 }
 
+/** The tail cap in force: an explicit positive option wins, else the model's current cap. */
+function resolveTailCap(option: number | undefined, current: number | undefined): number {
+  if (typeof option === 'number' && Number.isFinite(option) && option > 0) return Math.floor(option);
+  if (typeof current === 'number' && Number.isFinite(current) && current > 0) return Math.floor(current);
+  return DEFAULT_TRACE_TAIL_CAP;
+}
+
+/** Deep-copy the last `cap` sessions of a corpus into a trace tail. */
+function copyTraceTail(traces: Trace[], cap: number): Trace[] {
+  const tail = cap > 0 ? traces.slice(-cap) : [];
+  return tail.map((t) => t.map((e) => ({ ...e })));
+}
+
 export class BrainV4 {
   private v3: BrainV3;
   private model4: BrainModelV4;
 
   constructor(model?: BrainModelV4) {
     this.model4 = model ?? emptyBrainModelV4();
+    // Models serialized before the trace tail existed lack the fields;
+    // normalize so every code path can rely on them.
+    if (!Array.isArray(this.model4.traceTail)) this.model4.traceTail = [];
+    if (
+      typeof this.model4.traceTailCap !== 'number' ||
+      !Number.isFinite(this.model4.traceTailCap) ||
+      this.model4.traceTailCap <= 0
+    ) {
+      this.model4.traceTailCap = DEFAULT_TRACE_TAIL_CAP;
+    }
     this.v3 = new BrainV3(this.model4.core);
   }
 
@@ -2278,6 +2365,7 @@ export class BrainV4 {
    */
   learnFromTraces(traces: Trace[], options: LearnV4Options = {}): BrainModelV4 {
     const executions = this.model4.executions;
+    const tailCap = resolveTailCap(options.tailCap, this.model4.traceTailCap);
     const core = this.v3.learnFromTraces(traces, options);
     const behaviorModel = trainBehaviorModel(traces);
     this.model4 = {
@@ -2289,21 +2377,58 @@ export class BrainV4 {
       behavior: { model: behaviorModel, band: learnBehaviorBand(behaviorModel, traces) },
       platforms: trainPlatformBrains(traces, options.platforms),
       executions,
+      traceTail: copyTraceTail(traces, tailCap),
+      traceTailCap: tailCap,
     };
     return this.model4;
   }
 
   /**
-   * Online update through the v3 core (incremental Markov + decay
-   * state). The v4 batch layers (suffix tree, platform brains, guard)
-   * are NOT rebuilt by an online update — they refresh on the next
-   * learnFromTraces(); ensemble experts are always rebuilt from the
-   * retained traces at prediction time, so suggestEnsemble stays fresh.
+   * Rebuild the v4 batch layers (suffix tree, session-guard behavior
+   * model + band, per-platform brains) from the model's bounded trace
+   * tail. No-op on an empty tail (the lazily-built fallbacks in
+   * behaviorOrBuild/platformsOrBuild then still apply).
    */
-  learnOnline(newTraces: Trace[], now: number = Date.now()): BrainModelV4 {
+  private rebuildBatchLayers(options: { pst?: PstOptions; platforms?: PlatformBrainsOptions } = {}): void {
+    const tail = this.model4.traceTail;
+    if (!tail || tail.length === 0) return;
+    const behaviorModel = trainBehaviorModel(tail);
+    this.model4.pst = trainPst(tail, options.pst);
+    this.model4.behavior = { model: behaviorModel, band: learnBehaviorBand(behaviorModel, tail) };
+    this.model4.platforms = trainPlatformBrains(tail, options.platforms);
+  }
+
+  /**
+   * Online update: the v3 core absorbs the new sessions as before
+   * (incremental Markov + decay state), then the new sessions are
+   * appended to the model's bounded trace tail (trimmed to the cap in
+   * force) and the v4 batch layers — suffix tree, platform brains,
+   * session guard — are REBUILT from that tail. So platformPredict and
+   * scoreSession/guardVerdict reflect online data immediately, without
+   * the caller resending history and without a full learnFromTraces.
+   * The batch layers now describe the most recent `traceTailCap`
+   * sessions (default 200) — the documented memory bound. Ensemble
+   * weights are untouched (they were learned against the experts, and
+   * the experts are rebuilt from the retained traces at prediction
+   * time, so suggestEnsemble stays fresh regardless).
+   */
+  learnOnline(
+    newTraces: Trace[],
+    now: number = Date.now(),
+    options: LearnOnlineV4Options = {},
+  ): BrainModelV4 {
+    if (newTraces.length === 0) return this.model4;
     this.v3.learnOnline(newTraces, now);
     this.syncCore();
     this.model4.trainedAt = this.model4.core.trainedAt;
+    const tailCap = resolveTailCap(options.tailCap, this.model4.traceTailCap);
+    this.model4.traceTailCap = tailCap;
+    const merged = [
+      ...(this.model4.traceTail ?? []),
+      ...newTraces.map((t) => t.map((e) => ({ ...e }))),
+    ];
+    this.model4.traceTail = tailCap > 0 ? merged.slice(-tailCap) : [];
+    this.rebuildBatchLayers(options);
     return this.model4;
   }
 
@@ -2562,15 +2687,28 @@ export class BrainV4 {
    * model under kv 'brain:model:v4' and the latest self-eval health
    * under kv 'brain:health' — the key the server's insights endpoint
    * reads as predictionHealth (until now, nothing published it).
+   * When `options.runs` is provided, explainDrift(runs) is also
+   * published under kv 'brain:drift', which the insights endpoint
+   * prefers over its own drift port (driftSource: 'brain').
    */
-  async publishToServer(client: BrainServerClient): Promise<PublishResult> {
+  async publishToServer(
+    client: BrainServerClient,
+    options: PublishOptions = {},
+  ): Promise<PublishResult> {
     await client.put(BRAIN_MODEL_KV_KEY, this.toModel());
     const health = this.healthSnapshot();
     if (health) await client.put(BRAIN_HEALTH_KV_KEY, health);
+    let drift: DriftExplanation | null = null;
+    if (options.runs) {
+      drift = this.explainDrift(options.runs);
+      await client.put(BRAIN_DRIFT_KV_KEY, drift);
+    }
     return {
       modelKey: BRAIN_MODEL_KV_KEY,
       healthKey: BRAIN_HEALTH_KV_KEY,
       health,
+      driftKey: BRAIN_DRIFT_KV_KEY,
+      drift,
       publishedAt: Date.now(),
     };
   }
@@ -2675,6 +2813,9 @@ export class BrainV4 {
           model: behaviorModel,
           band: learnBehaviorBand(behaviorModel, traces),
         };
+        // Seed the bounded tail from the retained history so the first
+        // learnOnline after an upgrade can rebuild the batch layers.
+        upgraded.traceTail = copyTraceTail(traces, upgraded.traceTailCap);
       }
       return new BrainV4(upgraded);
     }
@@ -2844,6 +2985,10 @@ export interface PublishResultV5 {
   workflowCount: number;
   /** The health snapshot published (null when no evaluation exists). */
   health: BrainHealthSnapshot | null;
+  /** The kv key drift is published under (written only when runs were provided). */
+  driftKey: typeof BRAIN_DRIFT_KV_KEY;
+  /** The drift explanation published (null when no runs were provided). */
+  drift: DriftExplanation | null;
   publishedAt: number;
 }
 
@@ -3131,12 +3276,19 @@ export class BrainV5 {
   }
 
   /**
-   * Online update through the v4 core. The library is NOT re-filed by
-   * an online update (semantic mining is a batch operation) — it
-   * refreshes on the next learnFromTraces().
+   * Online update through the v4 core: the new sessions are absorbed
+   * incrementally AND the v4 batch layers (suffix tree, platform
+   * brains, session guard) are rebuilt from the v4 model's bounded
+   * trace tail — see BrainV4.learnOnline. The workflow LIBRARY is NOT
+   * re-filed by an online update (semantic mining is a batch
+   * operation) — it refreshes on the next learnFromTraces().
    */
-  learnOnline(newTraces: Trace[], now: number = Date.now()): BrainModelV5 {
-    this.v4.learnOnline(newTraces, now);
+  learnOnline(
+    newTraces: Trace[],
+    now: number = Date.now(),
+    options: LearnOnlineV4Options = {},
+  ): BrainModelV5 {
+    this.v4.learnOnline(newTraces, now, options);
     this.syncCore();
     this.model5.trainedAt = this.model5.core.trainedAt;
     return this.getModel();
@@ -3445,13 +3597,25 @@ export class BrainV5 {
    * 'brain:workflows' (served by /api/brain/workflows), the v4 core
    * model under the legacy kv 'brain:model:v4' (older consumers keep
    * working), and the latest self-eval health under kv 'brain:health'.
+   * When `options.runs` is provided, explainDrift(runs) is also
+   * published under kv 'brain:drift' — GET /api/brain/insights prefers
+   * it over its own drift port and marks it driftSource: 'brain'.
+   * Without runs, publishing behaves exactly as before.
    */
-  async publishToServer(client: BrainServerClient): Promise<PublishResultV5> {
+  async publishToServer(
+    client: BrainServerClient,
+    options: PublishOptions = {},
+  ): Promise<PublishResultV5> {
     await client.put(BRAIN_MODEL_V5_KV_KEY, this.toModel());
     await client.put(BRAIN_MODEL_KV_KEY, this.v4.toModel());
     await client.put(BRAIN_WORKFLOWS_KV_KEY, this.getWorkflowLibrary());
     const health = this.healthSnapshot();
     if (health) await client.put(BRAIN_HEALTH_KV_KEY, health);
+    let drift: DriftExplanation | null = null;
+    if (options.runs) {
+      drift = this.explainDrift(options.runs);
+      await client.put(BRAIN_DRIFT_KV_KEY, drift);
+    }
     return {
       modelKey: BRAIN_MODEL_V5_KV_KEY,
       legacyModelKey: BRAIN_MODEL_KV_KEY,
@@ -3459,6 +3623,8 @@ export class BrainV5 {
       healthKey: BRAIN_HEALTH_KV_KEY,
       workflowCount: this.model5.library.entries.length,
       health,
+      driftKey: BRAIN_DRIFT_KV_KEY,
+      drift,
       publishedAt: Date.now(),
     };
   }

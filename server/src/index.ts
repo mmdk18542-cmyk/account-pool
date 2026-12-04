@@ -5,13 +5,26 @@
  * Control surface for the web app, the Chrome extension and console agents:
  * REST (JSON) + SSE live event stream. Token auth on everything but /api/health.
  *
- * Port: env PORT, default 47831. DB: server/data/account-pool.db (one file).
+ * Port: env PORT, default 47831. Host: env HOST, default 127.0.0.1.
+ * DB: server/data/account-pool.db (one file; data dir override:
+ * ACCOUNT_POOL_DATA_DIR). Graceful shutdown on SIGINT/SIGTERM.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { randomUUID } from 'node:crypto';
-import { appendFileSync, mkdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import { appendAudit, DATA_DIR, getDb, nowIso, stmt } from './db.js';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { appendAudit, closeDb, DATA_DIR, DB_PATH, getDb, nowIso, stmt } from './db.js';
 import { decryptSecret, encryptSecret, generateApiToken, hashToken } from './crypto.js';
 import {
   aiChat,
@@ -30,6 +43,29 @@ import {
 } from './ai.js';
 
 const PORT = Number(process.env.PORT || 47831);
+const HOST = process.env.HOST || '127.0.0.1';
+const STARTED_AT = Date.now();
+
+/** Server version, read from the server package.json next to dist/. */
+let SERVER_VERSION = '0.0.0';
+try {
+  const pkg = JSON.parse(
+    readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8'),
+  ) as { version?: string };
+  if (pkg.version) SERVER_VERSION = pkg.version;
+} catch {
+  // Version is informational only; keep the fallback.
+}
+
+/** Error carrying an HTTP status, handled by the top-level catch. */
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 const PLATFORMS = ['google-workspace', 'facebook', 'instagram', 'tiktok', 'x', 'telegram'] as const;
 type PlatformId = (typeof PLATFORMS)[number];
 
@@ -65,12 +101,64 @@ function isAuthorized(req: IncomingMessage): boolean {
   const header = req.headers.authorization || '';
   const m = /^Bearer\s+(.+)$/i.exec(header);
   if (!m) return false;
-  const row = stmt('SELECT id FROM api_tokens WHERE token_hash = ?').get(hashToken(m[1].trim())) as
-    | { id: number }
-    | undefined;
-  if (!row) return false;
-  stmt('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(nowIso(), row.id);
+  // Constant-time comparison: the candidate's SHA-256 hash is compared
+  // against every stored token hash with timingSafeEqual, without
+  // short-circuiting on a match, so response timing reveals nothing
+  // about how close a guessed token was.
+  const candidate = Buffer.from(hashToken(m[1].trim()), 'hex');
+  const rows = stmt('SELECT id, token_hash FROM api_tokens').all() as { id: number; token_hash: string }[];
+  let matchedId: number | null = null;
+  for (const row of rows) {
+    const stored = Buffer.from(row.token_hash, 'hex');
+    if (stored.length === candidate.length && timingSafeEqual(stored, candidate)) matchedId = row.id;
+  }
+  if (matchedId === null) return false;
+  stmt('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(nowIso(), matchedId);
   return true;
+}
+
+/* -------- failed-auth rate limiting (per IP, in-memory) --------
+ * After AUTH_FAIL_LIMIT failed attempts from one IP, that IP is blocked
+ * for AUTH_BLOCK_MS (requests get 429 {error:'rate_limited'}). A
+ * successful login clears the counter. State is deliberately in-memory:
+ * a server restart resets it, which is fine for a single-user local
+ * backend — it exists to blunt scripted token guessing, not as a
+ * perimeter defense (the server binds to localhost by default). */
+const AUTH_FAIL_LIMIT = 10;
+const AUTH_WINDOW_MS = 60_000;
+const AUTH_BLOCK_MS = 60_000;
+interface AuthFailState {
+  count: number;
+  firstAt: number;
+  blockedUntil: number;
+}
+const authFails = new Map<string, AuthFailState>();
+
+function clientIp(req: IncomingMessage): string {
+  return req.socket.remoteAddress || 'unknown';
+}
+
+/** Seconds left in the IP's block, or 0 when not blocked. */
+function authBlockSeconds(ip: string): number {
+  const s = authFails.get(ip);
+  if (!s) return 0;
+  const rem = s.blockedUntil - Date.now();
+  return rem > 0 ? Math.ceil(rem / 1000) : 0;
+}
+
+function recordAuthFailure(ip: string): void {
+  const now = Date.now();
+  let s = authFails.get(ip);
+  if (!s || (s.blockedUntil <= now && now - s.firstAt > AUTH_WINDOW_MS)) {
+    s = { count: 0, firstAt: now, blockedUntil: 0 };
+    authFails.set(ip, s);
+  }
+  s.count += 1;
+  if (s.count >= AUTH_FAIL_LIMIT) s.blockedUntil = now + AUTH_BLOCK_MS;
+  // Opportunistic prune so the map cannot grow without bound.
+  if (authFails.size > 1000) {
+    for (const [k, v] of authFails) if (v.blockedUntil <= now && now - v.firstAt > AUTH_WINDOW_MS) authFails.delete(k);
+  }
 }
 
 /* ---------------- SSE ---------------- */
@@ -84,6 +172,37 @@ export function broadcast(event: string, data: unknown): void {
     } catch {
       sseClients.delete(res);
     }
+  }
+}
+
+/* ---------------- structured request log ----------------
+ * One JSON line per request appended to data/server.log:
+ * { at, ip, method, path, status, ms }. Rotated by size (~5 MB, 3
+ * files kept: server.log, server.log.1, server.log.2). The log NEVER
+ * contains Authorization headers, request bodies or credential values —
+ * only routing metadata. */
+const LOG_PATH = join(DATA_DIR, 'server.log');
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
+
+function rotateLogIfNeeded(): void {
+  try {
+    if (!existsSync(LOG_PATH) || statSync(LOG_PATH).size < LOG_MAX_BYTES) return;
+    const p1 = LOG_PATH + '.1';
+    const p2 = LOG_PATH + '.2';
+    if (existsSync(p2)) unlinkSync(p2);
+    if (existsSync(p1)) renameSync(p1, p2);
+    renameSync(LOG_PATH, p1);
+  } catch {
+    // Logging must never break request handling.
+  }
+}
+
+function logRequest(entry: Record<string, unknown>): void {
+  try {
+    rotateLogIfNeeded();
+    appendFileSync(LOG_PATH, JSON.stringify(entry) + '\n');
+  } catch {
+    // Logging must never break request handling.
   }
 }
 
@@ -103,13 +222,16 @@ function sendJson(res: ServerResponse, code: number, body: unknown): void {
   res.end(text);
 }
 
+/** JSON request bodies are capped at 2 MiB (raw chunk uploads use readRawBody and are exempt). */
+const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024;
+
 function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
     req.on('data', (c: Buffer) => {
       size += c.length;
-      if (size > 10 * 1024 * 1024) reject(new Error('body too large'));
+      if (size > MAX_JSON_BODY_BYTES) reject(new HttpError(413, 'body too large (JSON limit is 2 MiB)'));
       else chunks.push(c);
     });
     req.on('end', () => {
@@ -118,7 +240,7 @@ function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
       try {
         resolve(JSON.parse(text) as Record<string, unknown>);
       } catch {
-        reject(new Error('invalid JSON'));
+        reject(new HttpError(400, 'invalid JSON'));
       }
     });
     req.on('error', reject);
@@ -246,11 +368,58 @@ const ACCOUNT_COLUMNS: Record<string, string> = {
   lastError: 'last_error',
 };
 
+/* ---------------- admin: backup / restore ----------------
+ * Backups are consistent snapshots of the whole database made with
+ * SQLite's VACUUM INTO, stored as files in data/backups/. Restore
+ * first takes a safety backup of the current DB, then swaps the file
+ * and reopens — and is refused while execution runs are active or
+ * recording sessions are still open, so an in-flight operation can
+ * never be silently rolled back. */
+const BACKUP_DIR = join(DATA_DIR, 'backups');
+const BACKUP_NAME_RE = /^account-pool-[A-Za-z0-9-]+\.db$/;
+
+function newBackupName(kind: 'backup' | 'pre-restore'): string {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  let name = `account-pool-${kind}-${stamp}.db`;
+  if (existsSync(join(BACKUP_DIR, name))) name = `account-pool-${kind}-${stamp}-${randomUUID().slice(0, 8)}.db`;
+  return name;
+}
+
+function createBackupFile(kind: 'backup' | 'pre-restore'): { name: string; sizeBytes: number } {
+  mkdirSync(BACKUP_DIR, { recursive: true });
+  const name = newBackupName(kind);
+  const dest = join(BACKUP_DIR, name);
+  getDb().exec(`VACUUM INTO '${dest.replace(/'/g, "''")}'`);
+  return { name, sizeBytes: statSync(dest).size };
+}
+
+function listBackupFiles(): { name: string; sizeBytes: number; createdAt: string }[] {
+  if (!existsSync(BACKUP_DIR)) return [];
+  return readdirSync(BACKUP_DIR)
+    .filter((f) => BACKUP_NAME_RE.test(f))
+    .map((name) => {
+      const st = statSync(join(BACKUP_DIR, name));
+      return { name, sizeBytes: st.size, createdAt: st.mtime.toISOString() };
+    })
+    .sort((a, b) => (a.name < b.name ? 1 : -1));
+}
+
 /* ---------------- server ---------------- */
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
   const path = url.pathname.replace(/\/+$/, '') || '/';
+  const reqStartedAt = Date.now();
+  res.on('finish', () => {
+    logRequest({
+      at: nowIso(),
+      ip: clientIp(req),
+      method: req.method || '',
+      path,
+      status: res.statusCode,
+      ms: Date.now() - reqStartedAt,
+    });
+  });
   const origin = corsOrigin(req);
   if (origin) {
     res.setHeader('Access-Control-Allow-Origin', origin);
@@ -266,10 +435,45 @@ const server = createServer(async (req, res) => {
   try {
     if (path === '/api/health' && req.method === 'GET') {
       getDb();
-      return sendJson(res, 200, { ok: true, service: 'account-pool', db: 'sqlite (own file)', time: nowIso() });
+      const accounts = (stmt('SELECT COUNT(*) AS n FROM accounts WHERE archived = 0').get() as { n: number }).n;
+      let dbSizeBytes = 0;
+      try {
+        dbSizeBytes = statSync(DB_PATH).size;
+        const walPath = DB_PATH + '-wal';
+        if (existsSync(walPath)) dbSizeBytes += statSync(walPath).size;
+      } catch {
+        // Size is informational; health must not fail over it.
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        service: 'account-pool',
+        db: 'sqlite (own file)',
+        time: nowIso(),
+        version: SERVER_VERSION,
+        uptimeSec: Math.floor((Date.now() - STARTED_AT) / 1000),
+        dbSizeBytes,
+        accounts,
+      });
     }
 
-    if (!isAuthorized(req)) return sendJson(res, 401, { error: 'unauthorized' });
+    if (path === '/api/version' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        service: 'account-pool',
+        version: SERVER_VERSION,
+        node: process.version,
+        startedAt: new Date(STARTED_AT).toISOString(),
+        uptimeSec: Math.floor((Date.now() - STARTED_AT) / 1000),
+      });
+    }
+
+    const ip = clientIp(req);
+    const blockedFor = authBlockSeconds(ip);
+    if (blockedFor > 0) return sendJson(res, 429, { error: 'rate_limited', retryAfterSec: blockedFor });
+    if (!isAuthorized(req)) {
+      recordAuthFailure(ip);
+      return sendJson(res, 401, { error: 'unauthorized' });
+    }
+    authFails.delete(ip);
     const actor = actorOf(req);
 
     /* ---- SSE live stream ---- */
@@ -721,9 +925,12 @@ const server = createServer(async (req, res) => {
        BrainV4.publishToServer stores the serialized v4 model under
        'brain:model:v4' and the latest self-eval health under
        'brain:health' — the key GET /api/brain/insights below reads as
-       predictionHealth. Keys are restricted to the 'brain:' namespace;
-       values are stored as JSON, exactly like the kvSet helper used by
-       the insights/proposals endpoints. */
+       predictionHealth. When runs are supplied it also stores the
+       brain's explainDrift payload under 'brain:drift', which the
+       insights endpoint prefers over its own drift port
+       (driftSource: 'brain'). Keys are restricted to the 'brain:'
+       namespace; values are stored as JSON, exactly like the kvSet
+       helper used by the insights/proposals endpoints. */
     if (path.startsWith('/api/brain/kv/') && (req.method === 'GET' || req.method === 'PUT')) {
       const key = decodeURIComponent(path.slice('/api/brain/kv/'.length));
       if (!key.startsWith('brain:') || key.length > 200) {
@@ -1115,6 +1322,18 @@ const server = createServer(async (req, res) => {
         }
       }
 
+      // Brain-published drift wins over the port above: when the brain
+      // facade has published its own explainDrift payload under kv
+      // 'brain:drift' (publishToServer with runs), serve THAT and say
+      // so via driftSource — the port is only the fallback for when no
+      // brain has published drift yet.
+      const publishedDrift = kvGet('brain:drift');
+      let driftSource: 'brain' | 'server-port' = 'server-port';
+      if (publishedDrift !== null && typeof publishedDrift === 'object') {
+        driftStatus = publishedDrift as Record<string, unknown>;
+        driftSource = 'brain';
+      }
+
       const proposals = (kvGet('brain:proposals') as Record<string, unknown>[] | null) ?? [];
       const pendingProposals = proposals.filter(
         (p) => ((p.state as string | undefined) ?? 'proposed') === 'proposed',
@@ -1126,6 +1345,7 @@ const server = createServer(async (req, res) => {
         routines,
         predictionHealth: kvGet('brain:health'),
         driftStatus,
+        driftSource,
         pendingProposals,
         sessionCount,
         implementation: 'server-port of brain BrainV3.insights',
@@ -1404,18 +1624,124 @@ const server = createServer(async (req, res) => {
       );
     }
 
+    /* ---- admin: backup / restore ---- */
+    if (path === '/api/admin/backup' && req.method === 'POST') {
+      const created = createBackupFile('backup');
+      appendAudit(actor, 'admin.backup', created.name, { sizeBytes: created.sizeBytes });
+      broadcast('admin.backup', { name: created.name });
+      return sendJson(res, 201, { ok: true, ...created, createdAt: nowIso() });
+    }
+    if (path === '/api/admin/backups' && req.method === 'GET') {
+      return sendJson(res, 200, { backups: listBackupFiles() });
+    }
+    if (path === '/api/admin/restore' && req.method === 'POST') {
+      const body = await readBody(req);
+      const name = typeof body.name === 'string' ? body.name : '';
+      // Strict validation: a bare backup file name only — no directories,
+      // no traversal, only names this server itself generates.
+      if (!BACKUP_NAME_RE.test(name) || basename(name) !== name) {
+        appendAudit(actor, 'admin.restore_rejected', name || undefined, { reason: 'invalid backup name' });
+        return sendJson(res, 400, { error: 'invalid backup name' });
+      }
+      const src = join(BACKUP_DIR, name);
+      if (!existsSync(src)) return sendJson(res, 404, { error: 'backup not found', name });
+      const activeRuns = (
+        stmt("SELECT COUNT(*) AS n FROM execution_runs WHERE status = 'running'").get() as { n: number }
+      ).n;
+      const openRecordings = (
+        stmt('SELECT COUNT(*) AS n FROM recording_sessions WHERE ended_at IS NULL').get() as { n: number }
+      ).n;
+      if (activeRuns > 0 || openRecordings > 0) {
+        appendAudit(actor, 'admin.restore_rejected', name, { reason: 'work in flight', activeRuns, openRecordings });
+        return sendJson(res, 409, {
+          error: `restore refused: ${activeRuns} execution run(s) active, ${openRecordings} recording session(s) open — finish or stop them first`,
+          activeRuns,
+          openRecordings,
+        });
+      }
+      // Safety first: snapshot the current DB so a restore is reversible.
+      const safety = createBackupFile('pre-restore');
+      closeDb();
+      try {
+        copyFileSync(src, DB_PATH);
+        for (const suffix of ['-wal', '-shm']) {
+          const stale = DB_PATH + suffix;
+          if (existsSync(stale)) unlinkSync(stale);
+        }
+      } catch (err) {
+        getDb(); // reopen whatever is on disk before reporting the failure
+        throw err;
+      }
+      getDb(); // reopen the restored file (migrations are idempotent)
+      const accounts = (stmt('SELECT COUNT(*) AS n FROM accounts WHERE archived = 0').get() as { n: number }).n;
+      appendAudit(actor, 'admin.restore', name, { safetyBackup: safety.name, accounts });
+      broadcast('admin.restored', { name, safetyBackup: safety.name });
+      return sendJson(res, 200, { ok: true, restored: name, safetyBackup: safety.name, accounts });
+    }
+
     return sendJson(res, 404, { error: 'not found', path });
   } catch (err) {
+    if (err instanceof HttpError) return sendJson(res, err.status, { error: err.message });
     return sendJson(res, 500, { error: err instanceof Error ? err.message : 'internal error' });
   }
 });
 
 getDb();
 ensureBootstrapToken();
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`Account Pool server listening on http://127.0.0.1:${PORT}`);
-  console.log('Database: server/data/account-pool.db (single file — copy it to back up)');
+server.listen(PORT, HOST, () => {
+  console.log(`Account Pool server v${SERVER_VERSION} listening on http://${HOST}:${PORT}`);
+  console.log(`Database: ${DB_PATH} (single file — copy it to back up)`);
 });
+
+/* ---------------- graceful shutdown ----------------
+ * On SIGINT/SIGTERM: stop accepting connections, end SSE streams,
+ * checkpoint the WAL into the main DB file, close the database and
+ * exit 0. A bounded force-exit guarantees the process never hangs. */
+let shutdownStarted = false;
+function gracefulShutdown(signal: string): void {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  console.log(`\n${signal} received — shutting down gracefully…`);
+  const force = setTimeout(() => {
+    try {
+      closeDb();
+    } catch {
+      // Nothing more we can do.
+    }
+    console.log('Shutdown forced after timeout; database closed.');
+    process.exit(0);
+  }, 5000);
+  for (const res of sseClients) {
+    try {
+      res.end();
+    } catch {
+      // Already gone.
+    }
+  }
+  sseClients.clear();
+  setTimeout(() => {
+    try {
+      server.closeIdleConnections?.();
+    } catch {
+      // Older runtimes: the force timer still bounds shutdown.
+    }
+  }, 250).unref();
+  setTimeout(() => {
+    try {
+      server.closeAllConnections?.();
+    } catch {
+      // Same as above.
+    }
+  }, 3000).unref();
+  server.close(() => {
+    clearTimeout(force);
+    closeDb();
+    console.log('Account Pool server stopped — WAL checkpointed, database closed.');
+    process.exit(0);
+  });
+}
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
 // Keep decryptSecret referenced for future credential-read endpoints.
 void decryptSecret;

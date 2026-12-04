@@ -1,0 +1,31 @@
+# Account Pool — systemd *user* unit.
+#
+# Install:
+#   1. Adjust the paths below if the project does not live in
+#      ~/account-pool (WorkingDirectory + ExecStart must point at the
+#      server/ folder of the checkout).
+#   2. Build once:  cd ~/account-pool/server && npm install && npm run build
+#   3. cp account-pool.service ~/.config/systemd/user/
+#   4. systemctl --user daemon-reload
+#      systemctl --user enable --now account-pool
+#   Logs: journalctl --user -u account-pool -f
+#   Optional: loginctl enable-linger $USER   (keep running after logout)
+
+[Unit]
+Description=Account Pool — self-hosted backend (own SQLite DB, REST + SSE)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/account-pool/server
+ExecStart=/usr/bin/node %h/account-pool/server/dist/index.js
+Restart=on-failure
+RestartSec=3
+# Configuration (defaults shown; uncomment to change):
+# Environment=PORT=47831
+# Environment=HOST=127.0.0.1
+# Environment=ACCOUNT_POOL_DATA_DIR=%h/account-pool/server/data
+# Environment=ACCOUNT_POOL_KEY=<64 hex chars>   (else data/.key is used)
+
+[Install]
+WantedBy=default.target

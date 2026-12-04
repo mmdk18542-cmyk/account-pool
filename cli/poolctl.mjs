@@ -16,6 +16,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
 
 const CLI_DIR = dirname(fileURLToPath(import.meta.url));
 const LOCAL_MODEL_PATH = join(CLI_DIR, 'brain-model.json');
@@ -76,6 +77,7 @@ async function api(cfg, path, { method = 'GET', body } = {}) {
   if (!res.ok) {
     const msg =
       (data && typeof data === 'object' && (data.error?.message || data.message)) ||
+      (data && typeof data === 'object' && typeof data.error === 'string' ? data.error : null) ||
       `HTTP ${res.status} ${res.statusText}`;
     throw new ApiError('http_error', msg, res.status);
   }
@@ -207,6 +209,41 @@ async function cmdStatus(cfg, json) {
   console.log(`Health:  ${health?.status || health?.ok === true ? 'ok' : JSON.stringify(health)}`);
   console.log(`Accounts: ${accounts.length}`);
   for (const [k, v] of Object.entries(byStatus)) console.log(`  ${k}: ${v}`);
+  return out;
+}
+
+async function cmdServerBackup(cfg, json) {
+  const data = await api(cfg, '/api/admin/backup', { method: 'POST', body: {} });
+  const out = { ok: true, ...data };
+  if (json) return out;
+  console.log(`Backup created: ${data.name} (${data.sizeBytes} bytes)`);
+  return out;
+}
+
+async function cmdServerBackups(cfg, json) {
+  const data = await api(cfg, '/api/admin/backups');
+  const backups = asArray(data, 'backups');
+  const out = { ok: true, backups };
+  if (json) return out;
+  printTable(
+    backups.map((b) => ({ name: b.name, size: b.sizeBytes, created: b.createdAt })),
+    [
+      { key: 'name', label: 'NAME' },
+      { key: 'size', label: 'BYTES' },
+      { key: 'created', label: 'CREATED' },
+    ],
+  );
+  return out;
+}
+
+async function cmdServerRestore(cfg, json, name) {
+  if (!name) throw new ApiError('usage', 'server restore needs a backup name (see: poolctl server backups).');
+  const data = await api(cfg, '/api/admin/restore', { method: 'POST', body: { name } });
+  const out = { ok: true, ...data };
+  if (json) return out;
+  console.log(
+    `Restored database from ${data.restored} (${data.accounts} account(s)). Pre-restore safety backup: ${data.safetyBackup}`,
+  );
   return out;
 }
 
@@ -719,8 +756,55 @@ async function cmdBrainFeedback(cfg, json, id, decisionWord) {
 }
 
 // ---------------------------------------------------------------------------
-// Brain v5 — workflow library views, sensitivity + forecast (ports)
+// Brain v5 — workflow library views, sensitivity + forecast
+//
+// sensitivity/forecast FIRST delegate to the true brain library via
+// brain/cli-bridge.mjs (which imports the compiled brain/dist and runs
+// the real explain.ts functions). Only when brain/dist is missing or
+// the bridge fails do the built-in ports below answer. The JSON
+// `implementation` field says which engine answered:
+// 'brain-library' | 'cli-port'.
 // ---------------------------------------------------------------------------
+
+const BRAIN_BRIDGE_PATH = join(CLI_DIR, '..', 'brain', 'cli-bridge.mjs');
+const BRAIN_DIST_EXPLAIN = join(CLI_DIR, '..', 'brain', 'dist', 'explain.js');
+
+/**
+ * Run one brain-bridge command ({ command, ...payload } as JSON on
+ * stdin). Resolves the parsed { ok: true, ... } stdout object, or null
+ * when the bridge is unavailable/fails — callers then fall back to
+ * their ports. Never throws.
+ */
+async function tryBrainBridge(command, payload) {
+  if (!existsSync(BRAIN_BRIDGE_PATH) || !existsSync(BRAIN_DIST_EXPLAIN)) return null;
+  try {
+    const stdout = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [BRAIN_BRIDGE_PATH], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const timer = setTimeout(() => child.kill('SIGKILL'), 60_000);
+      timer.unref?.();
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => (out += d));
+      child.stderr.on('data', (d) => (err += d));
+      child.on('error', (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve(out);
+        else reject(new Error(`brain bridge exited ${code}: ${err.trim()}`));
+      });
+      child.stdin.end(JSON.stringify({ command, ...payload }));
+    });
+    const parsed = JSON.parse(stdout);
+    return parsed && parsed.ok === true ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 async function cmdBrainWorkflowsList(cfg, json) {
   const data = await api(cfg, '/api/brain/workflows');
@@ -856,10 +940,11 @@ function insufficientRuns(what, total, usable) {
   );
 }
 
-// JS port of the tornado half of brain explain.ts oneAtATime, using a
-// plain inverse-distance-weighted surrogate (the brain library's
-// sensitivity() uses its local-polynomial surrogate — rankings agree
-// on influential parameters; absolute swings are port approximations).
+// FALLBACK port of the tornado half of brain explain.ts oneAtATime,
+// using a plain inverse-distance-weighted surrogate (the brain
+// library's sensitivity() uses its local-polynomial surrogate —
+// rankings agree on influential parameters; absolute swings are port
+// approximations). Used only when the brain bridge is unavailable.
 function tornadoPort(runs, space) {
   const norm = {};
   for (const s of space) {
@@ -922,16 +1007,22 @@ async function cmdBrainSensitivity(cfg, json, algorithmId) {
       ? { name, type: 'number' }
       : { name, type: 'categorical' };
   });
-  const tornado = tornadoPort(runs, space);
+  // Preferred engine: the true brain library via brain/cli-bridge.mjs.
+  const bridged = await tryBrainBridge('sensitivity', { runs, space });
+  const engine = bridged ? 'brain-library' : 'cli-port';
+  const tornado = bridged ? bridged.tornado : tornadoPort(runs, space);
   const out = {
     ok: true,
     algorithm: algorithmId ?? null,
     runsUsed: runs.length,
     ...tornado,
-    implementation: 'poolctl port — IDW surrogate sweep (brain library equivalent: BrainV5.sensitivity())',
+    ...(bridged ? { morris: bridged.morris, interactions: bridged.interactions } : {}),
+    implementation: engine,
   };
   if (json) return out;
-  console.log(`Sensitivity over ${runs.length} stored run(s)${algorithmId ? ` of ${algorithmId}` : ''} (IDW port):`);
+  console.log(
+    `Sensitivity over ${runs.length} stored run(s)${algorithmId ? ` of ${algorithmId}` : ''} (${engine === 'brain-library' ? 'brain library' : 'IDW port'}):`,
+  );
   printTable(
     tornado.ranking.map((e) => ({
       param: e.param,
@@ -949,10 +1040,11 @@ async function cmdBrainSensitivity(cfg, json, algorithmId) {
   return out;
 }
 
-// JS port of brain explain.ts forecastRuns (Theil–Sen trend + MAD
-// prediction intervals). The port fits the recent window only — the
-// library version additionally forecasts on the last change-point
-// segment when one is detected.
+// FALLBACK port of brain explain.ts forecastRuns (Theil–Sen trend +
+// MAD prediction intervals). The port fits the recent window only —
+// the library version additionally forecasts on the last change-point
+// segment when one is detected. Used only when the brain bridge is
+// unavailable.
 function forecastPort(scores, horizon) {
   const ys = scores.slice(-24);
   const w = ys.length;
@@ -998,16 +1090,21 @@ async function cmdBrainForecast(cfg, json, algorithmId, flags) {
     .filter((r) => r.score !== null)
     .sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
   if (usable.length < 2) throw insufficientRuns('brain forecast', all.length, usable.length);
-  const result = forecastPort(usable.map((r) => r.score), horizon);
+  // Preferred engine: the true brain library via brain/cli-bridge.mjs
+  // (real forecastRuns — including last-segment-only fitting after a
+  // change point). The port below is the fallback.
+  const bridged = await tryBrainBridge('forecast', { runs: usable, horizon });
+  const engine = bridged ? 'brain-library' : 'cli-port';
+  const result = bridged ? bridged.forecast : forecastPort(usable.map((r) => r.score), horizon);
   const out = {
     ok: true,
     algorithm: algorithmId ?? null,
     ...result,
-    implementation: 'poolctl port of brain.forecastRuns (Theil–Sen + MAD intervals, recent window; no segmentation)',
+    implementation: engine,
   };
   if (json) return out;
   console.log(
-    `Forecast over ${result.basedOnPoints} run(s)${algorithmId ? ` of ${algorithmId}` : ''}: slope ${result.slopePerStep.toFixed(3)}/run, best so far ${result.bestSoFar}`,
+    `Forecast over ${result.basedOnPoints} run(s)${algorithmId ? ` of ${algorithmId}` : ''} (${engine === 'brain-library' ? 'brain library' : 'port'}): slope ${result.slopePerStep.toFixed(3)}/run, best so far ${result.bestSoFar}`,
   );
   printTable(
     result.forecasts.map((f) => ({
@@ -1055,8 +1152,12 @@ Usage:
   poolctl brain executions show <id>   Show one execution run with its step journal
   poolctl brain workflows list   List the published semantic workflow library (Brain v5)
   poolctl brain workflows diff <id> <vA> <vB>   Step-level diff between two workflow versions
-  poolctl brain sensitivity [algorithm]   Tornado sensitivity over stored runs (IDW port)
-  poolctl brain forecast [algorithm] [--horizon 5]   Score forecast with 95% intervals (port)
+  poolctl server backup        Snapshot the whole DB into data/backups/ (VACUUM INTO)
+  poolctl server backups       List DB backups on the server
+  poolctl server restore <name>   Restore the DB from a backup (safety backup taken first;
+                               refused while execution runs / recordings are in flight)
+  poolctl brain sensitivity [algorithm]   Tornado sensitivity over stored runs (brain library via bridge; IDW port fallback)
+  poolctl brain forecast [algorithm] [--horizon 5]   Score forecast with 95% intervals (brain library via bridge; port fallback)
                                (Execution itself is driven by the user's agent via
                                 brain/src/executor.ts — poolctl never executes macros.)
 
@@ -1108,6 +1209,9 @@ async function main() {
     else if (cmd === 'brain' && sub === 'executions' && arg === 'show' && positional[3]) out = await cmdBrainExecutionsShow(cfg, json, positional[3]);
     else if (cmd === 'brain' && sub === 'workflows' && arg === 'list') out = await cmdBrainWorkflowsList(cfg, json);
     else if (cmd === 'brain' && sub === 'workflows' && arg === 'diff') out = await cmdBrainWorkflowsDiff(cfg, json, positional[3], positional[4], positional[5]);
+    else if (cmd === 'server' && sub === 'backup') out = await cmdServerBackup(cfg, json);
+    else if (cmd === 'server' && sub === 'backups') out = await cmdServerBackups(cfg, json);
+    else if (cmd === 'server' && sub === 'restore' && arg) out = await cmdServerRestore(cfg, json, arg);
     else if (cmd === 'brain' && sub === 'sensitivity') out = await cmdBrainSensitivity(cfg, json, arg);
     else if (cmd === 'brain' && sub === 'forecast') out = await cmdBrainForecast(cfg, json, arg, flags);
     else {

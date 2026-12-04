@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Account Pool — launchd user agent example (macOS).
+
+  Install:
+    1. Adjust the paths below to where the project lives on your Mac
+       (search for /Users/YOU/account-pool and replace).
+    2. Build once:  cd /Users/YOU/account-pool/server && npm install && npm run build
+    3. cp com.accountpool.server.plist ~/Library/LaunchAgents/
+    4. launchctl load -w ~/Library/LaunchAgents/com.accountpool.server.plist
+  Stop:  launchctl unload ~/Library/LaunchAgents/com.accountpool.server.plist
+  Logs:  /Users/YOU/account-pool/server/data/launchd.log
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.accountpool.server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/Users/YOU/account-pool/server/dist/index.js</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/YOU/account-pool/server</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PORT</key>
+    <string>47831</string>
+    <key>HOST</key>
+    <string>127.0.0.1</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/YOU/account-pool/server/data/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOU/account-pool/server/data/launchd.log</string>
+</dict>
+</plist>

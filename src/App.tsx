@@ -17,6 +17,7 @@ import ConnectAccountPage from './pages/ConnectAccountPage';
 import PlatformSettingsPage from './pages/PlatformSettingsPage';
 import AccountDetailPage from './pages/AccountDetailPage';
 import { navigate } from './pages/pool-shared';
+import { initSync, useSyncStatus } from './core/sync';
 import {
   initializeVault,
   isUnlocked,
@@ -351,10 +352,31 @@ const NAV_ITEMS: Array<{
   },
 ];
 
+/** Slim offline strip: visible only when a backend is configured but
+ *  currently unreachable. The app keeps working on the local Dexie DB;
+ *  edits are pushed when the server returns (see src/core/sync.ts). */
+function OfflineBanner() {
+  const status = useSyncStatus();
+  if (status.connection !== 'offline' && status.connection !== 'error') return null;
+  return (
+    <div className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs text-amber-300">
+      Backend server unreachable — you are working offline on local data.
+      {status.pendingPushes > 0 &&
+        ` ${status.pendingPushes} local edit(s) will be pushed when it reconnects.`}
+    </div>
+  );
+}
+
 export default function App() {
   const route = useHashRoute();
   const go = useCallback((page: string, param?: string) => navigate(page, param), []);
   const openAccount = useCallback((id: string) => navigate('account', id), []);
+
+  // Backend sync: initial pull + SSE live refresh (no-op when the user
+  // has not configured a server in Platform Settings).
+  useEffect(() => {
+    void initSync();
+  }, []);
 
   return (
     <div className="flex min-h-screen bg-pool-bg text-pool-text">
@@ -393,6 +415,7 @@ export default function App() {
 
       {/* Main */}
       <main className="min-w-0 flex-1">
+        <OfflineBanner />
         {route.page === 'dashboard' && (
           <DashboardPage onNavigate={go} onSelectAccount={openAccount} />
         )}

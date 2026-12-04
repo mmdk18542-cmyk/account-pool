@@ -8,6 +8,20 @@ own machine, and no company or cloud sits in the middle.
 
 📐 **Full system documentation:** [docs/ACCOUNT_POOL_SYSTEM.md](docs/ACCOUNT_POOL_SYSTEM.md)
 
+## Status — v1.1.0 (2026-12-04)
+
+**Full development release.** The web app now syncs with the self-hosted
+backend (server-first, Dexie offline fallback + reconcile, Backend Server
+settings card); the server is production-hardened (graceful shutdown,
+backup/restore endpoints, auth rate limiting, version endpoint, start
+scripts + systemd/launchd service files); the brain is completed
+(`learnOnline` rebuilds all layers, compiled `brain/dist` + CLI bridge so
+`poolctl` runs the real library, brain-published drift preferred by server
+insights); and the extension is packaged with regenerated PNG icons and a
+ready-to-sideload `extension.zip`. Verified: web 42/42 tests, brain
+240/240 tests, server/CLI/extension smoke all green. Details:
+[CHANGELOG.md](CHANGELOG.md).
+
 ## Components
 
 | Component | Folder | What it does |

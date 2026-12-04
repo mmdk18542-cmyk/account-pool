@@ -4,6 +4,7 @@ import {
   type PlatformId, type VaultLike,
 } from './pool-shared';
 import { Card, PageShell, PlatformBadge, btnDanger, btnGhost, btnPrimary, inputCls, labelCls } from './pool-ui';
+import BackendServerCard from './BackendServerCard';
 
 function redirectUri(): string {
   try { return `${window.location.origin}/oauth/callback`; } catch { return '/oauth/callback'; }
@@ -83,6 +84,7 @@ export default function PlatformSettingsPage() {
   if (!unlocked) {
     return (
       <PageShell title="Platform Settings" subtitle="Developer credentials live in the encrypted vault. Unlock it to view or change them.">
+        <BackendServerCard />
         <Card className="max-w-md p-6">
           <h2 className="text-lg font-semibold text-pool-text">Vault locked</h2>
           <p className="mt-1 text-sm text-pool-muted">
@@ -115,6 +117,8 @@ export default function PlatformSettingsPage() {
       }
     >
       {savedNote && <div className="mb-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-300">{savedNote}</div>}
+
+      <BackendServerCard />
 
       {/* Redirect URI — shared by all OAuth platforms */}
       <Card className="mb-6 p-5">

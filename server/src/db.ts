@@ -8,10 +8,17 @@
  */
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const DATA_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'data');
+/**
+ * Data directory: server/data by default; override with the
+ * ACCOUNT_POOL_DATA_DIR env var (absolute or relative path) to keep the
+ * database somewhere else (e.g. a synced folder or a separate disk).
+ */
+export const DATA_DIR = process.env.ACCOUNT_POOL_DATA_DIR
+  ? resolve(process.env.ACCOUNT_POOL_DATA_DIR)
+  : join(dirname(fileURLToPath(import.meta.url)), '..', 'data');
 export const DB_PATH = join(DATA_DIR, 'account-pool.db');
 
 let db: DatabaseSync | null = null;
@@ -37,6 +44,27 @@ export function stmt(sql: string) {
     stmtCache.set(sql, s);
   }
   return s;
+}
+
+/**
+ * Checkpoint the WAL into the main DB file and close the connection.
+ * Used by graceful shutdown and by backup-restore (which swaps the DB
+ * file). The next getDb() call transparently reopens the database.
+ */
+export function closeDb(): void {
+  if (!db) return;
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Checkpoint is best-effort; closing still flushes what it can.
+  }
+  try {
+    db.close();
+  } catch {
+    // Already closed — nothing to do.
+  }
+  db = null;
+  stmtCache.clear();
 }
 
 export function nowIso(): string {
